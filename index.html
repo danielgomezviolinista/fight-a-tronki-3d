@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d17" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Fight a Tronki 3D" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="assets/icon-512.png" />
+  <title>Fight a Tronki 3D</title>
+  <link rel="stylesheet" href="style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Aviso girar móvil -->
+  <div id="rotate-overlay">
+    <div class="rotate-box">
+      <div class="rotate-icon">📱↻</div>
+      <h2>GIRA EL MÓVIL</h2>
+      <p>Fight a Tronki 3D se juega en horizontal.</p>
+    </div>
+  </div>
+
+  <!-- PANTALLA DE SELECCIÓN ESTILO TEKKEN -->
+  <div id="select-screen" class="screen active">
+    <header class="select-header">
+      <div class="title-box">
+        <h1>FIGHT A TRONKI 3D</h1>
+        <p id="select-subtitle">ELIGE A TU LUCHADOR (J1)</p>
+      </div>
+      <div class="header-tools">
+        <div class="diff-group" role="group" aria-label="Dificultad">
+          <button class="diff-btn" data-diff="easy">FÁCIL</button>
+          <button class="diff-btn active" data-diff="normal">NORMAL</button>
+          <button class="diff-btn" data-diff="hard">DIFÍCIL</button>
+        </div>
+        <button id="btn-fs-select" class="tool-btn" title="Pantalla completa">⛶</button>
+        <button id="btn-mute-select" class="tool-btn" title="Sonido">🔊</button>
+      </div>
+    </header>
+
+    <!-- Escaparate VS en grande antes de elegir -->
+    <section class="vs-showcase">
+      <div id="vs-p1-panel" class="vs-panel p1" title="Toca para cambiar J1">
+        <div class="vs-art-wrap">
+          <img id="vs-p1-img" class="vs-art hidden" src="" alt="" />
+          <div id="vs-p1-fallback" class="vs-fallback">J1</div>
+        </div>
+        <div class="vs-info">
+          <span class="slot-badge p1">JUGADOR 1</span>
+          <h2 id="vs-p1-name">ELIGE LUCHADOR</h2>
+          <p id="vs-p1-nick" class="vs-nick">Pasa o toca una tarjeta</p>
+          <p id="vs-p1-spec" class="vs-spec"></p>
+          <div class="stat-bars">
+            <div class="stat-row"><span>VID</span><div class="stat-track"><div id="vs-p1-hp" class="stat-fill"></div></div></div>
+            <div class="stat-row"><span>VEL</span><div class="stat-track"><div id="vs-p1-spd" class="stat-fill"></div></div></div>
+            <div class="stat-row"><span>POD</span><div class="stat-track"><div id="vs-p1-pwr" class="stat-fill"></div></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="vs-center-emblem">VS</div>
+
+      <div id="vs-p2-panel" class="vs-panel p2" title="Toca para cambiar CPU">
+        <div class="vs-info right-align">
+          <span class="slot-badge p2">RIVAL CPU</span>
+          <h2 id="vs-p2-name">ELIGE RIVAL</h2>
+          <p id="vs-p2-nick" class="vs-nick">Esperando elección</p>
+          <p id="vs-p2-spec" class="vs-spec"></p>
+          <div class="stat-bars">
+            <div class="stat-row"><span>VID</span><div class="stat-track"><div id="vs-p2-hp" class="stat-fill"></div></div></div>
+            <div class="stat-row"><span>VEL</span><div class="stat-track"><div id="vs-p2-spd" class="stat-fill"></div></div></div>
+            <div class="stat-row"><span>POD</span><div class="stat-track"><div id="vs-p2-pwr" class="stat-fill"></div></div></div>
+          </div>
+        </div>
+        <div class="vs-art-wrap">
+          <img id="vs-p2-img" class="vs-art hidden" src="" alt="" />
+          <div id="vs-p2-fallback" class="vs-fallback">CPU</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Plantel 5x2 -->
+    <div id="roster-grid" class="roster-grid"></div>
+
+    <!-- Pie de selección -->
+    <footer class="select-footer">
+      <div class="selected-preview">
+        <span id="p1-label" class="tag-p1">J1: ---</span>
+        <span class="vs-mini">VS</span>
+        <span id="p2-label" class="tag-p2">CPU: ---</span>
+      </div>
+      <div class="footer-btns">
+        <button id="btn-random" class="btn-secondary">ALEATORIO</button>
+        <button id="btn-start" class="btn-primary" disabled>¡A LUCHAR 3D!</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- PANTALLA DE COMBATE 3D -->
+  <div id="fight-screen" class="screen">
+    <div id="viewport"></div>
+
+    <!-- Capas cinematográficas -->
+    <div id="vignette" class="vignette"></div>
+    <div id="hit-flash" class="hit-flash"></div>
+    <div id="floating-layer" class="floating-layer"></div>
+
+    <!-- HUD superior -->
+    <div class="hud">
+      <div class="fighter-hud left">
+        <div class="hud-top">
+          <div class="name-row">
+            <span id="hud-p1-name" class="f-name">J1</span>
+            <span id="hud-p1-nick" class="f-nick"></span>
+          </div>
+          <div id="hud-p1-rounds" class="rounds"></div>
+        </div>
+        <div class="hp-track">
+          <div id="hud-p1-hp-delay" class="hp-delay"></div>
+          <div id="hud-p1-hp" class="hp-fill"></div>
+        </div>
+        <div class="sp-track"><div id="hud-p1-sp" class="sp-fill"></div></div>
+      </div>
+
+      <div class="hud-center">
+        <div id="hud-timer" class="timer">99</div>
+        <div class="mini-row">
+          <button id="btn-pad-toggle" class="mini-btn" title="Mostrar/ocultar botones táctiles">🎮</button>
+          <button id="btn-fs-fight" class="mini-btn" title="Pantalla completa">⛶</button>
+          <button id="btn-mute-fight" class="mini-btn" title="Sonido">🔊</button>
+          <button id="btn-exit" class="mini-btn" title="Volver al selector">✕</button>
+        </div>
+      </div>
+
+      <div class="fighter-hud right">
+        <div class="hud-top">
+          <div id="hud-p2-rounds" class="rounds"></div>
+          <div class="name-row right-row">
+            <span id="hud-p2-name" class="f-name">CPU</span>
+            <span id="hud-p2-nick" class="f-nick"></span>
+          </div>
+        </div>
+        <div class="hp-track">
+          <div id="hud-p2-hp-delay" class="hp-delay"></div>
+          <div id="hud-p2-hp" class="hp-fill"></div>
+        </div>
+        <div class="sp-track"><div id="hud-p2-sp" class="sp-fill"></div></div>
+      </div>
+    </div>
+
+    <!-- Contadores de combo -->
+    <div id="combo-p1" class="combo-badge left hidden">
+      <span class="combo-hits">2 HITS!</span>
+      <span class="combo-dmg">24 DMG</span>
+    </div>
+    <div id="combo-p2" class="combo-badge right hidden">
+      <span class="combo-hits">2 HITS!</span>
+      <span class="combo-dmg">24 DMG</span>
+    </div>
+
+    <!-- Banda de presentación UFC previa -->
+    <div id="pres-banner" class="pres-banner hidden">
+      <span id="pres-tag" class="pres-tag">EN LA ESQUINA AZUL</span>
+      <strong id="pres-name" class="pres-name">LUIS</strong>
+      <em id="pres-nick" class="pres-nick">"EL GEÓGRAFO"</em>
+    </div>
+    <div id="pres-skip" class="pres-skip hidden">Toca o pulsa Espacio para saltar presentación</div>
+
+    <!-- Banner cinematográfico Super Flash -->
+    <div id="super-banner" class="super-banner hidden">
+      <img id="super-portrait" class="super-portrait hidden" src="" alt="" />
+      <div class="super-text-box">
+        <span id="super-char" class="super-char">LUCHADOR</span>
+        <strong id="super-move" class="super-move">ATAQUE ESPECIAL</strong>
+      </div>
+    </div>
+
+    <!-- Anuncios centrales -->
+    <div id="announcement" class="announcement"></div>
+    <div id="loading-overlay" class="loading hidden">Cargando patio y luchadores 3D...</div>
+
+    <!-- Controles táctiles (Flechas grandes + Puño, Patada, Bloq + SUPER gigante) -->
+    <div id="touch-controls" class="touch-controls">
+      <div class="dpad">
+        <button class="ctrl-btn dpad-big" data-act="left">◀</button>
+        <div class="dpad-col">
+          <button class="ctrl-btn dpad-med" data-act="up">▲</button>
+          <button class="ctrl-btn dpad-med" data-act="down">▼</button>
+        </div>
+        <button class="ctrl-btn dpad-big" data-act="right">▶</button>
+      </div>
+
+      <div class="action-pad">
+        <div class="action-top">
+          <button class="ctrl-btn btn-punch" data-act="punch">PUÑO</button>
+          <button class="ctrl-btn btn-kick" data-act="kick">PATADA</button>
+          <button class="ctrl-btn btn-block" data-act="block">BLOQ</button>
+        </div>
+        <button id="btn-super" class="ctrl-btn btn-super" data-act="special">SUPER (0%)</button>
+      </div>
+    </div>
+
+    <div class="pc-hint">PC: A/D mover · W saltar · J puño (x3 combo) · K patada (S+K lanzador) · L bloquear · Espacio SUPER</div>
+
+    <!-- Menú fin de combate -->
+    <div id="gameover-overlay" class="overlay hidden">
+      <h2 id="winner-text">¡VICTORIA!</h2>
+      <p id="winner-sub"></p>
+      <div class="overlay-btns">
+        <button id="btn-rematch" class="btn-primary">REVANCHA</button>
+        <button id="btn-back" class="btn-secondary">ELEGIR OTROS</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
