@@ -1,13 +1,21 @@
-const CACHE_NAME = "fight-a-tronki-3d-v2";
+const CACHE_NAME = "fight-a-tronki-3d-v4";
 const CORE_ASSETS = [
   "./",
   "./index.html",
   "./style.css",
   "./main.js",
+  "./vfx.js",
   "./manifest.json",
   "./assets/icon-512.png",
   "./assets/stage/patio_bg.jpeg",
-  "./assets/stage/patio_floor.jpeg"
+  "./assets/stage/patio_floor.jpeg",
+  "./assets/vfx/baguette.png",
+  "./assets/vfx/banana.png",
+  "./assets/vfx/banana_peel.png",
+  "./assets/vfx/drawing_paper.png",
+  "./assets/vfx/ring.png",
+  "./assets/vfx/harpoon.png",
+  "./assets/vfx/luis_meteor.png"
 ];
 
 self.addEventListener("install", (event) => {
