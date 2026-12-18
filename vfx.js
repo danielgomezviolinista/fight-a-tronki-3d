@@ -76,28 +76,52 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
   // Listas activas
   let particles = [];
   let shockwaves = [];
-  let lights = [];
+  let flash = null;
   let projectiles = [];
   let hazards = [];
   let activeSwings = [];
   let stunRings = [];
 
-  function clear() {
-    particles.forEach((p) => scene.remove(p.mesh));
-    shockwaves.forEach((w) => scene.remove(w.mesh));
-    lights.forEach((l) => scene.remove(l.light));
-    projectiles.forEach((p) => {
-      scene.remove(p.mesh);
-      if (p.rope) scene.remove(p.rope);
-      if (p.light) scene.remove(p.light);
+  // Dos luces fijas reutilizables: crear/quitar luces obliga a recompilar los materiales (tirones)
+  const flashLight = new THREE.PointLight(0xffffff, 0, 8);
+  const projLight = new THREE.PointLight(0xffffff, 0, 10);
+  scene.add(flashLight, projLight);
+
+  function useProjLight(color, intensity, position) {
+    projLight.color.setHex(color);
+    projLight.intensity = intensity;
+    projLight.position.copy(position);
+    return projLight;
+  }
+
+  // Quita de la escena y libera memoria de GPU (las texturas son compartidas y se conservan)
+  function drop(obj) {
+    scene.remove(obj);
+    obj.traverse((o) => {
+      if (o.material) o.material.dispose();
+      if (o.geometry && !o.isSprite) o.geometry.dispose();
     });
-    hazards.forEach((h) => scene.remove(h.mesh));
-    activeSwings.forEach((s) => scene.remove(s.pivot));
-    stunRings.forEach((r) => scene.remove(r.group));
+  }
+
+  function dropProjectile(p) {
+    drop(p.mesh);
+    if (p.rope) drop(p.rope);
+    if (p.light) p.light.intensity = 0;
+  }
+
+  function clear() {
+    particles.forEach((p) => drop(p.mesh));
+    shockwaves.forEach((w) => drop(w.mesh));
+    projectiles.forEach(dropProjectile);
+    hazards.forEach((h) => drop(h.mesh));
+    activeSwings.forEach((s) => drop(s.pivot));
+    stunRings.forEach((r) => drop(r.group));
+    flashLight.intensity = 0;
+    projLight.intensity = 0;
 
     particles = [];
     shockwaves = [];
-    lights = [];
+    flash = null;
     projectiles = [];
     hazards = [];
     activeSwings = [];
@@ -106,10 +130,10 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
 
   // --- 3. Partículas suaves (chispas rasgadas, humo/harina/niebla, flashes) ---
   function spawnFlashLight(x, y, z, color, intensity = 10, life = 0.13) {
-    const light = new THREE.PointLight(color, intensity, 8);
-    light.position.set(x, y, z);
-    scene.add(light);
-    lights.push({ light, life, maxLife: life, maxIntensity: intensity });
+    flashLight.color.setHex(color);
+    flashLight.position.set(x, y, z);
+    flashLight.intensity = intensity;
+    flash = { life, maxLife: life, maxIntensity: intensity };
   }
 
   function spawnStreakBurst(x, y, z, color, count = 14, speed = 9) {
@@ -184,48 +208,35 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
     shockwaves.push({ mesh, life, maxLife: life, maxScale });
   }
 
-  // Impacto contundente estilo Tekken (sin ningún cuadrado)
-  function spawnHitImpact(x, y, z, opts = {}) {
-    const { isHeavy = false, isBlock = false, isSpecial = false } = opts;
-    const color = isBlock ? 0x72efdd : isSpecial ? 0xff4d6d : isHeavy ? 0xff9f1c : 0xffd166;
-
-    // Flash radial central
+  function spawnGlow(x, y, z, color, size, grow, life) {
     const core = new THREE.Sprite(new THREE.SpriteMaterial({
       map: glowTex,
-      color: isBlock ? 0x90e0ef : 0xffffff,
+      color,
       transparent: true,
       blending: THREE.AdditiveBlending,
       depthWrite: false
     }));
-    core.position.set(x, y, z + 0.15);
-    const baseS = isSpecial ? 2.4 : isHeavy ? 1.65 : 1.1;
-    core.scale.set(baseS, baseS, 1);
+    core.position.set(x, y, z);
+    core.scale.set(size, size, 1);
     scene.add(core);
-    particles.push({ mesh: core, vx: 0, vy: 0, vz: 0, gravity: 0, drag: 1, grow: 2.2, life: 0.14, maxLife: 0.14, kind: "glow" });
-
-    spawnFlashLight(x, y, z + 0.5, color, isSpecial ? 18 : isHeavy ? 12 : 7, isSpecial ? 0.2 : 0.11);
-    spawnShockRing(x, y, z + 0.12, color, isSpecial ? 4.4 : isHeavy ? 2.8 : 1.8, isSpecial ? 0.3 : 0.2, false);
-    spawnStreakBurst(x, y, z + 0.1, color, isSpecial ? 24 : isHeavy ? 16 : 10, isSpecial ? 13 : isHeavy ? 10 : 7.5);
-    if (isHeavy || isSpecial) spawnSmokeCloud(x, 0.15, 0, 0xd8d2c5, 6, 0.65, 3.2, 0.45);
+    particles.push({ mesh: core, vx: 0, vy: 0, vz: 0, gravity: 0, drag: 1, grow, life, maxLife: life, kind: "glow" });
   }
 
-  // Arco de estela luminosa al soltar golpe fuerte / patada / lanzador
-  function spawnStrikeArc(x, y, facing, color = 0xffb703, upward = false) {
-    const geo = new THREE.RingGeometry(0.65, 1.15, 24, 1, -0.7, 1.7);
-    const mat = new THREE.MeshBasicMaterial({
-      color,
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.85,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(x + facing * 0.45, y, 0.25);
-    if (facing === -1) mesh.scale.x = -1;
-    if (upward) mesh.rotation.z = 0.85;
-    scene.add(mesh);
-    shockwaves.push({ mesh, life: 0.18, maxLife: 0.18, maxScale: 1.45 });
+  // Golpe normal: destello pequeño y unas pocas chispas. Lo grande se reserva a los especiales.
+  function spawnHitImpact(x, y, z, opts = {}) {
+    const { isHeavy = false, isBlock = false, isSpecial = false } = opts;
+    const color = isBlock ? 0x72efdd : isSpecial ? 0xff4d6d : isHeavy ? 0xff9f1c : 0xffd166;
+
+    if (!isSpecial || isBlock) {
+      spawnGlow(x, y, z + 0.15, color, isHeavy && !isBlock ? 0.5 : 0.34, 0.8, 0.09);
+      spawnStreakBurst(x, y, z + 0.1, color, isHeavy && !isBlock ? 5 : 3, 4.5);
+      return;
+    }
+    spawnGlow(x, y, z + 0.15, 0xffffff, 2.4, 2.2, 0.14);
+    spawnFlashLight(x, y, z + 0.5, color, 18, 0.2);
+    spawnShockRing(x, y, z + 0.12, color, 4.4, 0.3, false);
+    spawnStreakBurst(x, y, z + 0.1, color, 24, 13);
+    spawnSmokeCloud(x, 0.15, 0, 0xd8d2c5, 6, 0.65, 3.2, 0.45);
   }
 
   function spawnKatanaSlashes(x, y) {
@@ -294,9 +305,7 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
       mesh.scale.x = f; // Mira hacia el rival y la cola de fuego queda detrás
       mesh.position.set(x + f * 0.9, 1.45, 0.25);
       scene.add(mesh);
-      const fireLight = new THREE.PointLight(0xff6b2b, 14, 10);
-      fireLight.position.copy(mesh.position);
-      scene.add(fireLight);
+      const fireLight = useProjLight(0xff6b2b, 14, mesh.position);
       spawnFlashLight(x + f * 0.6, 1.4, 0.5, 0xff7b00, 16, 0.25);
       spawnStreakBurst(x + f * 0.6, 1.4, 0.2, 0xff8800, 20, 11);
       projectiles.push({
@@ -343,9 +352,7 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
       sp.scale.set(1.25, 1.25, 1);
       sp.position.set(x + f * 0.9, 1.28, 0.22);
       scene.add(sp);
-      const light = new THREE.PointLight(0xffd166, 10, 7);
-      light.position.copy(sp.position);
-      scene.add(light);
+      const light = useProjLight(0xffd166, 10, sp.position);
       projectiles.push({
         type: "ring", owner: fighter, mesh: sp, light,
         vx: f * 9.0, vy: 0, damage: 19 * fighter.data.power, life: 1.25,
@@ -514,12 +521,11 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
 
   // --- 5. Actualización por frame ---
   function update(dt, rawDt, match, AudioManager, spawnFloating3D) {
-    // Luces de impacto
-    for (let i = lights.length - 1; i >= 0; i--) {
-      const l = lights[i];
-      l.life -= rawDt;
-      l.light.intensity = Math.max(0, (l.life / l.maxLife) * l.maxIntensity);
-      if (l.life <= 0) { scene.remove(l.light); lights.splice(i, 1); }
+    // Luz de impacto
+    if (flash) {
+      flash.life -= rawDt;
+      flashLight.intensity = Math.max(0, (flash.life / flash.maxLife) * flash.maxIntensity);
+      if (flash.life <= 0) flash = null;
     }
 
     // Partículas suaves
@@ -530,12 +536,13 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
       p.mesh.position.y += p.vy * dt;
       p.mesh.position.z += p.vz * dt;
       p.vy += p.gravity * dt;
-      p.vx *= p.drag; p.vy *= p.drag;
+      const drag = Math.pow(p.drag, dt * 60); // Igual a 30 que a 120 FPS
+      p.vx *= drag; p.vy *= drag;
       const ratio = Math.max(0, p.life / p.maxLife);
       p.mesh.material.opacity = p.kind === "smoke" ? ratio * 0.65 : ratio;
       if (p.grow) p.mesh.scale.multiplyScalar(1 + p.grow * dt);
       if (p.kind === "streak") p.mesh.material.rotation = Math.atan2(p.vy, p.vx);
-      if (p.life <= 0) { scene.remove(p.mesh); particles.splice(i, 1); }
+      if (p.life <= 0) { drop(p.mesh); particles.splice(i, 1); }
     }
 
     // Ondas de choque y arcos de golpe
@@ -545,7 +552,7 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
       const prog = 1 - w.life / w.maxLife;
       w.mesh.scale.setScalar(1 + prog * w.maxScale);
       w.mesh.material.opacity = Math.max(0, 1 - prog);
-      if (w.life <= 0) { scene.remove(w.mesh); shockwaves.splice(i, 1); }
+      if (w.life <= 0) { drop(w.mesh); shockwaves.splice(i, 1); }
     }
 
     // Mandoble de la barra de pan gigante de Lucas
@@ -570,7 +577,6 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
         if (Math.sign(dx) === s.facing && Math.abs(dx) < 3.05 && Math.abs(target.group.position.y - oy) < 1.8) {
           s.hasHit = true;
           AudioManager.playSFX("heavy");
-          spawnHitImpact(target.group.position.x, target.group.position.y + 1.2, 0.25, { isSpecial: true });
           spawnShockRing(target.group.position.x, 0.08, 0, 0xffd166, 4.6, 0.35, true);
           spawnSmokeCloud(target.group.position.x, 0.9, 0.2, 0xffffff, 18, 1.0, 4.8, 0.8);
           target.takeDamage(s.damage, 11.5, ox, { isSpecial: true, launchY: 7.5 });
@@ -581,7 +587,7 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
         s.pivot.children[0].material.opacity = Math.max(0, 1 - (p - 0.75) / 0.25);
       }
       if (s.t >= s.duration) {
-        scene.remove(s.pivot);
+        drop(s.pivot);
         activeSwings.splice(i, 1);
       }
     }
@@ -627,7 +633,6 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
           isSpecial: true,
           launchY: p.type === "luis_meteor" ? 6.5 : 0
         });
-        spawnHitImpact(target.group.position.x, target.group.position.y + 1.15, 0.25, { isSpecial: true });
         if (p.type === "luis_meteor") {
           spawnShockRing(target.group.position.x, 0.08, 0, 0xff6b2b, 5.4, 0.4, true);
           spawnSmokeCloud(target.group.position.x, 1.1, 0.2, 0xff8800, 12, 0.95, 5.2, 0.55);
@@ -645,13 +650,13 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
             spawnStunAura(target, 2.1, 0x7b2cbf, true);
           }
         }
-        scene.remove(p.mesh); if (p.rope) scene.remove(p.rope); if (p.light) scene.remove(p.light);
+        dropProjectile(p);
         projectiles.splice(i, 1);
         continue;
       }
 
       if (p.life <= 0 || Math.abs(p.mesh.position.x) > ARENA_LIMIT + 2.2 || p.mesh.position.y < -0.1) {
-        scene.remove(p.mesh); if (p.rope) scene.remove(p.rope); if (p.light) scene.remove(p.light);
+        dropProjectile(p);
         projectiles.splice(i, 1);
       }
     }
@@ -664,14 +669,13 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
       const target = h.owner === match.p1 ? match.p2 : match.p1;
       if (match.phase === "fight" && Math.abs(target.group.position.x - h.mesh.position.x) < 0.72 && target.group.position.y < 0.25 && target.state !== "ko") {
         AudioManager.playSFX("special_10");
-        spawnHitImpact(target.group.position.x, 0.4, 0.2, { isHeavy: true });
-        target.takeDamage(15, 6.8, h.mesh.position.x, { unblockable: true, launchY: 10.2 });
+        target.takeDamage(15, 6.8, h.mesh.position.x, { unblockable: true, launchY: 10.2, isSpecial: true });
         spawnFloating3D(target.group.position.x, 2.15, "GUARD BREAK", "#ff4d6d");
-        scene.remove(h.mesh);
+        drop(h.mesh);
         hazards.splice(i, 1);
         continue;
       }
-      if (h.life <= 0) { scene.remove(h.mesh); hazards.splice(i, 1); }
+      if (h.life <= 0) { drop(h.mesh); hazards.splice(i, 1); }
     }
 
     // Aros de aturdimiento agresivos
@@ -689,11 +693,11 @@ export function createVFXSystem(scene, renderer, ARENA_LIMIT) {
         }
       }
       if (r.life <= 0 || r.target.state !== "stunned") {
-        scene.remove(r.group);
+        drop(r.group);
         stunRings.splice(i, 1);
       }
     }
   }
 
-  return { clear, spawnHitImpact, spawnStrikeArc, spawnKatanaSlashes, launchSpecial, update };
+  return { clear, spawnHitImpact, spawnKatanaSlashes, launchSpecial, update };
 }

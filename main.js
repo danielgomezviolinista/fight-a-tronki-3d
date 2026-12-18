@@ -326,7 +326,11 @@ const AudioManager = (() => {
     if (muted) return;
     ensure();
     const myToken = ++voiceToken;
-    const buf = await loadVoiceBuffer(key);
+    // Con red lenta se usa la voz de respaldo en vez de dejar la presentación colgada
+    const buf = await Promise.race([
+      loadVoiceBuffer(key),
+      new Promise((resolve) => setTimeout(() => resolve(null), 2500))
+    ]);
     if (myToken !== voiceToken) return;
 
     duckBGM(true);
@@ -407,7 +411,8 @@ scene.fog = new THREE.FogExp2(0x3a3248, 0.013);
 
 camera = new THREE.PerspectiveCamera(42, 16 / 9, 0.1, 120);
 renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const IS_TOUCH = window.matchMedia("(pointer: coarse)").matches;
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, IS_TOUCH ? 1.5 : 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -422,7 +427,7 @@ scene.add(hemiLight);
 const keyLight = new THREE.DirectionalLight(0xffcf87, 2.75);
 keyLight.position.set(9, 7.5, 5.5);
 keyLight.castShadow = true;
-keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.mapSize.set(IS_TOUCH ? 1024 : 2048, IS_TOUCH ? 1024 : 2048);
 keyLight.shadow.camera.near = 1;
 keyLight.shadow.camera.far = 32;
 keyLight.shadow.camera.left = -9;
@@ -580,19 +585,68 @@ buildPatioStage();
 const fbxLoader = new FBXLoader();
 const gltfLoader = new GLTFLoader();
 const sharedClips = {};
-let sharedClipsLoaded = false;
+const CLIP_NAMES = ["walk", "punch", "kick", "block", "hit", "ko"];
+let sharedClipsPromise = null;
 
-async function loadSharedAnimationsOnce() {
-  if (sharedClipsLoaded) return;
-  sharedClipsLoaded = true;
-  await Promise.all(
-    ["walk", "punch", "kick", "block", "hit", "ko"].map(async (name) => {
+// Descarga con progreso. Si no llega ningún dato en 20 s se corta y se reintenta una vez,
+// para que la pantalla de carga nunca se quede esperando indefinidamente.
+async function fetchBuffer(url, onProgress = () => {}, attempts = 2) {
+  for (let i = 1; ; i++) {
+    const ctrl = new AbortController();
+    let timer = 0;
+    const alive = () => { clearTimeout(timer); timer = setTimeout(() => ctrl.abort(), 20000); };
+    try {
+      alive();
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) throw new Error(`${res.status} ${url}`);
+      const total = Number(res.headers.get("content-length")) || 0;
+      const reader = res.body.getReader();
+      const chunks = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        alive();
+        chunks.push(value);
+        size += value.length;
+        if (total) onProgress(Math.min(1, size / total));
+      }
+      onProgress(1);
+      const out = new Uint8Array(size);
+      let off = 0;
+      chunks.forEach((c) => { out.set(c, off); off += c.length; });
+      return out.buffer;
+    } catch (err) {
+      if (i >= attempts) throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+// Ambos luchadores esperan a la MISMA promesa (antes el segundo seguía sin animaciones)
+function loadSharedAnimations() {
+  if (!sharedClipsPromise) {
+    sharedClipsPromise = Promise.all(CLIP_NAMES.filter((n) => !sharedClips[n]).map(async (name) => {
       try {
-        const fbx = await fbxLoader.loadAsync(`assets/animations/${name}.fbx`);
+        const fbx = fbxLoader.parse(await fetchBuffer(`assets/animations/${name}.fbx`), "");
         if (fbx.animations[0]) sharedClips[name] = fbx.animations[0];
-      } catch (_) {}
-    })
-  );
+      } catch (err) { console.warn("Animación no cargada:", name, err); }
+    })).then(() => {
+      if (CLIP_NAMES.some((n) => !sharedClips[n])) sharedClipsPromise = null; // Reintentar en el próximo combate
+    });
+  }
+  return sharedClipsPromise;
+}
+
+// Espera (máx. 5 s) a que se decodifiquen las texturas para no ver modelos en blanco
+async function waitForTextures(model) {
+  const maps = [];
+  model.traverse((o) => {
+    if (o.isMesh) [].concat(o.material).forEach((m) => { if (m && m.map) maps.push(m.map); });
+  });
+  const limit = performance.now() + 5000;
+  while (maps.some((t) => !t.image) && performance.now() < limit) await new Promise((r) => setTimeout(r, 50));
 }
 
 function retargetClipForModel(sourceClip, modelRoot, keepHipsPos = false) {
@@ -744,18 +798,18 @@ class Fighter3D {
     this.flashTimer = 0;
     this.spineBone = null; // Torsión de torso en el cruzado
     this.lastTwist = 0;
-    this.arcPending = null; // Estela de golpe pendiente de soltar en la fase activa
 
     this.resetForRound(startX, facing);
   }
 
-  async loadModel() {
-    await loadSharedAnimationsOnce();
+  async loadModel(onProgress) {
     const fbxPath = `assets/models/p${this.data.id}.fbx`;
     const glbPath = `assets/models/p${this.data.id}.glb`;
 
     try {
-      const model = await fbxLoader.loadAsync(fbxPath);
+      const [buffer] = await Promise.all([fetchBuffer(fbxPath, onProgress), loadSharedAnimations()]);
+      const model = fbxLoader.parse(buffer, "");
+      await waitForTextures(model);
       normalizeModel(model);
       this.group.add(model);
       this.mixer = new THREE.AnimationMixer(model);
@@ -769,10 +823,10 @@ class Fighter3D {
       });
       this.fadeTo("idle", 0);
       return;
-    } catch (_) {}
+    } catch (err) { console.warn("FBX no cargado:", fbxPath, err); }
 
     try {
-      const gltf = await gltfLoader.loadAsync(glbPath);
+      const gltf = await gltfLoader.parseAsync(await fetchBuffer(glbPath, onProgress, 1), "assets/models/");
       const model = gltf.scene;
       normalizeModel(model);
       this.group.add(model);
@@ -857,18 +911,26 @@ class Fighter3D {
     this.comboDmgTaken = 0;
     this.animTime = 0;
     this.auraMesh.visible = false;
-    this.arcPending = null;
     this.setHitFlash(false);
     // Variables IA equilibrada
     this.aiCooldown = 0.7;
     this.aiMode = "approach";
     this.aiModeTimer = 0.8;
     this.aiBlocks = 0;
+    this.aiBlockTimer = 0;
+    this.aiSawAttack = false;
     this.fadeTo("idle", 0.1);
   }
 
+  // Libera mallas y texturas de la GPU: en móvil se acumulaban en cada combate
   dispose() {
     scene.remove(this.group);
+    if (this.mixer) this.mixer.stopAllAction();
+    this.group.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.skeleton) o.skeleton.dispose();
+      if (o.material) [].concat(o.material).forEach((m) => { if (m.map) m.map.dispose(); m.dispose(); });
+    });
   }
 
   // Guarda materiales con emisivo (para el pulso de impacto) y el hueso del torso
@@ -890,7 +952,7 @@ class Fighter3D {
     });
   }
 
-  // Pulso emisivo blanco breve al recibir impacto (se restaura el emisivo original)
+  // Pulso emisivo blanco breve al recibir un especial (se restaura el emisivo original)
   setHitFlash(on) {
     this.flashTimer = on ? 0.08 : 0;
     this.flashMats.forEach(({ mat, base, baseIntensity }) => {
@@ -909,7 +971,6 @@ class Fighter3D {
           this.attackHasHit = false;
           this.vx = this.facing * (this.punchStep === 3 ? 4.8 : 1.7);
           this.beginTimedMove("punch", "punch", MOVE_TIMES[`punch${this.punchStep}`]);
-          this.arcPending = this.punchStep === 3 ? { y: 1.4, color: 0xffb703, dual: true } : null;
         }
         return;
       }
@@ -918,26 +979,24 @@ class Fighter3D {
       this.comboWindow = 0.56; // Ventana de combo: 0.22s tras el puñetazo
       this.vx = this.facing * (this.punchStep === 3 ? 4.8 : 1.5);
       this.beginTimedMove("punch", "punch", MOVE_TIMES[`punch${this.punchStep}`]);
-      this.arcPending = this.punchStep === 3 ? { y: 1.4, color: 0xffb703, dual: true } : null;
       return;
     }
 
     if (this.state === "punch") return;
-    if (type === "special" && this.sp < 100) return;
+    if (type === "special" && (this.sp < 100 || match.pendingSpecial)) return;
 
     this.attackHasHit = false;
     this.punchStep = 0;
     if (type === "kick") {
       this.vx = this.facing * 2.9;
       this.beginTimedMove("kick", "kick", MOVE_TIMES.kick);
-      this.arcPending = { y: 1.05, color: 0xffb703 };
     } else if (type === "launcher") {
       this.vx = this.facing * 2.2;
       this.vy = 3.5;
       this.beginTimedMove("launcher", "kick", MOVE_TIMES.launcher);
-      this.arcPending = { y: 0.95, color: 0xff4d6d, upward: true };
     } else if (type === "special") {
       this.sp = 0;
+      this.escapeTurned = false;
       this.state = "special";
       this.stateTimer = 0.72;
       this.vx = 0;
@@ -962,6 +1021,8 @@ class Fighter3D {
 
   takeDamage(dmg, knockback, fromX, opts = {}) {
     if (this.state === "ko" || this.invuln > 0) return false;
+    // Sin daño fuera del asalto ni durante el arranque cinematográfico del propio especial
+    if (match.phase !== "fight" || match.pendingSpecial === this) return false;
     const { unblockable = false, launchY = 0, isSpecial = false } = opts;
     const blocking = this.state === "block" && !unblockable;
     const finalDmg = blocking ? Math.max(1, Math.round(dmg * 0.2)) : Math.round(dmg);
@@ -993,7 +1054,7 @@ class Fighter3D {
     if (this.state === "block" && unblockable) {
       spawnFloating3D(this.group.position.x, 2.35, "GUARD BREAK", "#ff4d6d");
     }
-    this.setHitFlash(true);
+    if (isSpecial) this.setHitFlash(true);
 
     this.activeSpecial = null;
     this.auraMesh.visible = false;
@@ -1014,7 +1075,7 @@ class Fighter3D {
     }
 
     this.fadeTo("hit", 0.05, MOVE_TIMES.hit);
-    match.shake = Math.min(0.36, 0.1 + finalDmg * 0.008);
+    match.shake = isSpecial ? Math.min(0.36, 0.1 + finalDmg * 0.008) : finalDmg >= 14 ? 0.06 : 0.025;
     match.hitstop = isSpecial ? 0.14 : finalDmg >= 15 ? 0.075 : 0.04;
     if (isSpecial) {
       triggerHitFlash();
@@ -1054,21 +1115,10 @@ class Fighter3D {
       this.lastTwist = Math.sin(Math.PI * THREE.MathUtils.clamp(progress, 0, 1)) * 0.38 * this.facing;
       this.spineBone.rotateY(this.lastTwist);
     }
-    // Estela luminosa al entrar en la fase activa del golpe
-    if (this.arcPending) {
-      if (!attacking) this.arcPending = null;
-      else if (progress >= 0.22) {
-        const a = this.arcPending;
-        const { x, y } = this.group.position;
-        vfx.spawnStrikeArc(x, y + a.y, this.facing, a.color, !!a.upward);
-        if (a.dual) vfx.spawnStrikeArc(x, y + a.y - 0.14, this.facing, 0xff4d6d, false);
-        this.arcPending = null;
-      }
-    }
-
     // Estelas en especiales veloces + rebote de Dani
     if (this.state === "special" && this.activeSpecial) {
-      if (this.activeSpecial === "escape" && this.stateTimer < 0.32 && this.stateTimer > 0.28) {
+      if (this.activeSpecial === "escape" && !this.escapeTurned && this.stateTimer < 0.32) {
+        this.escapeTurned = true; // Un único giro, sin depender de los FPS
         this.vx = -this.vx;
         this.facing = -this.facing;
         this.attackHasHit = false;
@@ -1127,6 +1177,8 @@ class Fighter3D {
       }
     } else {
       this.vx *= Math.pow(0.01, dt);
+      // Fin de asalto: no quedarse andando o bloqueando en el sitio
+      if (["walk", "crouch", "block"].includes(this.state)) { this.state = "idle"; this.fadeTo("idle", 0.14); }
     }
 
     this.group.position.x += this.vx * dt;
@@ -1137,7 +1189,12 @@ class Fighter3D {
     } else {
       this.group.position.y = 0;
       this.vy = 0;
-      if (["jump", "launched"].includes(this.state)) this.state = "idle";
+      if (["jump", "launched"].includes(this.state)) {
+        // Sin limpiar el temporizador, la caída cortaba el siguiente movimiento
+        this.state = "idle";
+        this.stateTimer = 0;
+        this.fadeTo("idle", 0.14);
+      }
     }
 
     // Rebote en esquina con golpes fuertes (estilo Tekken Wall Bounce)
@@ -1145,7 +1202,7 @@ class Fighter3D {
       if (["hit", "launched"].includes(this.state) && Math.abs(this.vx) > 6.5) {
         this.vx = -this.vx * 0.55;
         this.vy = Math.max(this.vy, 5.2);
-        match.shake = 0.22;
+        match.shake = 0.08;
         vfx.spawnHitImpact(this.group.position.x, this.group.position.y + 1.2, 0.2, { isHeavy: true });
         spawnFloating3D(this.group.position.x, 2.1, "WALL BOUNCE", "#90e0ef");
       }
@@ -1392,6 +1449,7 @@ document.getElementById("fight-screen").addEventListener("pointerdown", () => {
 });
 
 async function runUFCPresentation() {
+  const current = match; // Si empieza otra partida, esta presentación se abandona
   match.phase = "presentation";
   match.presAborted = false;
   const banner = document.getElementById("pres-banner");
@@ -1409,9 +1467,9 @@ async function runUFCPresentation() {
   AudioManager.playCrowdIfReal();
 
   await AudioManager.speakVoice("intro_p1", "¡En la esquina azul!");
-  if (!match || match.presAborted) return;
+  if (match !== current || current.presAborted) return;
   await AudioManager.speakVoice(`fighter_${match.p1.data.id}`, `${match.p1.data.name}, ${match.p1.data.nick}`);
-  if (!match || match.presAborted) return;
+  if (match !== current || current.presAborted) return;
 
   // 2) Presentación J2 (sin repetir "esquina")
   match.presFocus = match.p2;
@@ -1422,9 +1480,9 @@ async function runUFCPresentation() {
   AudioManager.playSubDrop();
 
   await AudioManager.speakVoice("intro_p2", "¡Y frente a él!");
-  if (!match || match.presAborted) return;
+  if (match !== current || current.presAborted) return;
   await AudioManager.speakVoice(`fighter_${match.p2.data.id}`, `${match.p2.data.name}, ${match.p2.data.nick}`);
-  if (!match || match.presAborted) return;
+  if (match !== current || current.presAborted) return;
 
   finishPresentationAndStartRound();
 }
@@ -1438,22 +1496,35 @@ function finishPresentationAndStartRound() {
   startRound();
 }
 
+let loadToken = 0; // Invalida cargas en curso al salir o empezar otra partida
+
 async function startMatch(c1, c2) {
+  const token = ++loadToken;
   clearTimers();
   clearSceneFX();
   AudioManager.stopVoice();
-  if (match) { match.p1.dispose(); match.p2.dispose(); }
+  if (match) { match.p1.dispose(); match.p2.dispose(); match = null; }
 
   document.getElementById("select-screen").classList.remove("active");
   document.getElementById("fight-screen").classList.add("active");
   document.getElementById("gameover-overlay").classList.add("hidden");
-  document.getElementById("loading-overlay").classList.remove("hidden");
+  const loading = document.getElementById("loading-overlay");
+  const progress = [0, 0];
+  const showProgress = (i) => (v) => {
+    progress[i] = v;
+    if (token !== loadToken) return;
+    const pct = Math.round(((progress[0] + progress[1]) / 2) * 100);
+    loading.textContent = pct < 100 ? `Cargando luchadores... ${pct}%` : "Preparando el combate...";
+  };
+  showProgress(0)(0);
+  loading.classList.remove("hidden");
   syncViewport();
 
   const p1 = new Fighter3D(c1, -2.1, 1, false);
   const p2 = new Fighter3D(c2, 2.1, -1, true);
-  await Promise.all([p1.loadModel(), p2.loadModel()]);
-  document.getElementById("loading-overlay").classList.add("hidden");
+  await Promise.all([p1.loadModel(showProgress(0)), p2.loadModel(showProgress(1))]);
+  if (token !== loadToken) { p1.dispose(); p2.dispose(); return; }
+  loading.classList.add("hidden");
 
   match = {
     p1, p2, p1History: [], round: 1, timer: 99, timerAcc: 0, phase: "presentation",
@@ -1478,6 +1549,7 @@ function startRound() {
   match.timer = 99; match.timerAcc = 0; match.phase = "intro";
   match.superFreeze = 0; match.slowMoTimer = 0; match.impactSlowTimer = 0; match.hitstop = 0;
   match.pendingSpecial = null;
+  input.punch = false; input.kick = false; input.special = false;
 
   document.getElementById("super-banner").classList.add("hidden");
   document.getElementById("vignette").classList.remove("active");
@@ -1520,6 +1592,8 @@ function handleRoundEnd(winner) {
 }
 
 function exitToMenu() {
+  loadToken++;
+  document.getElementById("loading-overlay").classList.add("hidden");
   clearTimers(); clearSceneFX(); AudioManager.stopVoice();
   presSpot.intensity = 0;
   if (match) { match.p1.dispose(); match.p2.dispose(); match = null; }
@@ -1559,12 +1633,20 @@ function getCPUControls(dt) {
     cpu.aiModeTimer = 0.55 + Math.random() * 0.7;
   }
 
+  // Mantener la guardia un momento (antes duraba un solo fotograma y se veía un temblor)
+  if (cpu.aiBlockTimer > 0) { cpu.aiBlockTimer -= dt; c.block = true; return c; }
+
+  // Una única decisión de bloqueo por ataque visto, igual a cualquier tasa de FPS
   const plAttacking = ["punch", "kick", "launcher"].includes(delayed.state);
-  if (dist < 1.95 && plAttacking) {
+  const newAttack = plAttacking && !cpu.aiSawAttack && dist < 1.95;
+  cpu.aiSawAttack = plAttacking;
+  if (newAttack) {
     if (cpu.aiBlocks < cfg.maxBlocks && Math.random() < cfg.blockChance) {
-      c.block = true; cpu.aiBlocks++; return c;
+      cpu.aiBlocks++;
+      cpu.aiBlockTimer = 0.35;
+      c.block = true;
+      return c;
     }
-  } else {
     cpu.aiBlocks = 0;
   }
 
@@ -1587,7 +1669,7 @@ function getCPUControls(dt) {
     if (roll < 0.52) c.punch = true;
     else if (roll < 0.84) c.kick = true;
     else if (roll < 0.93 && difficulty === "hard") { c.down = true; c.kick = true; }
-    else c.block = true;
+    else { c.block = true; cpu.aiBlockTimer = 0.25; }
     cpu.aiCooldown = cfg.cdMin + Math.random() * (cfg.cdMax - cfg.cdMin);
   }
   return c;
@@ -1824,3 +1906,10 @@ window.addEventListener("keyup", (e) => {
   const a = keyMap[e.code];
   if (a && ["left", "right", "up", "down", "block"].includes(a)) input[a] = false;
 });
+// Al perder el foco no llega el "soltar": evita que el luchador siga andando solo
+function releaseInputs() {
+  Object.keys(input).forEach((k) => { input[k] = false; });
+  document.querySelectorAll(".ctrl-btn.pressed").forEach((b) => b.classList.remove("pressed"));
+}
+window.addEventListener("blur", releaseInputs);
+document.addEventListener("visibilitychange", releaseInputs);
